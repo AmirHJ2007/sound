@@ -28,6 +28,13 @@
   canvas { width:100%; height:120px; background:#141a24; border-radius:8px; display:block; direction:ltr; }
   #log { margin-top:22px; font-size:12px; color:var(--dim); direction:ltr; max-width:90vw; }
 
+  details#dbg { width:min(420px,92vw); margin-top:18px; text-align:left; direction:ltr; font-size:12px; color:var(--dim); }
+  details#dbg summary { cursor:pointer; text-align:center; direction:rtl; }
+  #dbg canvas { height:110px; margin-top:8px; }
+  #dbg pre { white-space:pre-wrap; word-break:break-all; margin:8px 0 0; font:11px/1.45 ui-monospace, Menlo, monospace; color:#b9c2d3; }
+  #dbg .sym { display:flex; flex-wrap:wrap; gap:2px; margin-top:8px; }
+  #dbg .sym span { font:10px ui-monospace, Menlo, monospace; padding:1px 3px; border-radius:3px; color:#fff; }
+
   #ok { position:fixed; inset:0; background:rgba(8,12,18,.92); display:none;
         flex-direction:column; align-items:center; justify-content:center; gap:20px; }
   #ok.show { display:flex; }
@@ -43,22 +50,22 @@
 </head>
 <body>
   <h1>تست گیرنده فراصوت</h1>
-  <p class="sub">دکمه رو بزن، اجازه‌ی میکروفون بده و گوشی رو نزدیک اسپیکر لپ‌تاپ بگیر.</p>
+  <p class="sub">دکمه رو بزن، اجازه‌ی میکروفون بده و گوشی رو نزدیک اسپیکر بگیر.</p>
 
   <button id="btn">شروع گوش دادن</button>
   <div id="status">آماده</div>
 
   <div class="band">
-    <label for="f0">فرکانس شروع (باید با فایل صوتی یکی باشه)</label>
+    <label for="f0">باند فرکانسی (باید با فرستنده یکی باشه)</label>
     <select id="f0">
-      <option value="17000">17000 Hz (test-17000.wav)</option>
-      <option value="17500">17500 Hz (test-17500.wav)</option>
-      <option value="18000" selected>18000 Hz (test-18000.wav)</option>
+      <option value="17650" selected>17650–19650 Hz (پیش‌فرض)</option>
+      <option value="17700">17700–19700 Hz</option>
+      <option value="17800">17800–19800 Hz</option>
     </select>
   </div>
 
   <div class="meter">
-    <label>شدت سیگنال پیام</label>
+    <label>شدت سیگنال در باند پیام</label>
     <div class="track"><div id="lvl"></div></div>
   </div>
 
@@ -68,107 +75,435 @@
   </div>
   <div id="log"></div>
 
+  <details id="dbg">
+    <summary>اطلاعات عیب‌یابی</summary>
+    <div>Band level per 125 Hz slice (dB): <span style="color:#4c8dff">■ last preamble</span> <span style="color:#8a93a6">■ noise floor</span></div>
+    <canvas id="bands" width="640" height="180"></canvas>
+    <div class="sym" id="syms"></div>
+    <pre id="dbgtxt">—</pre>
+  </details>
+
   <div id="ok">
     <svg class="check" viewBox="0 0 150 150"><circle cx="75" cy="75" r="68"/><path d="M45 78 L67 99 L106 56"/></svg>
     <div id="msg"></div>
     <button id="again">دوباره</button>
   </div>
 
+<script id="modem">
+// ==MODEM-BEGIN==
+// Protocol v2 receiver core (no DOM). Spec: PROTOCOL.md.  Runs unchanged in node for the benchmark.
+//   createReceiver({ sampleRate, fLow, fec:'soft'|'hard'|'none', combine:true, onMessage(text, bytes, meta), onDebug(ev) })
+//   .process(Float32Array)   feed microphone samples
+//   .level                   in-band level, dBFS
+function createReceiver(opt) {
+  'use strict';
+  const fs = opt.sampleRate;
+  const fLow = opt.fLow || 17650;
+  const fecMode = opt.fec || 'soft';
+  const useCombine = opt.combine !== false;
+  const onMessage = opt.onMessage || function () {};
+  const onDebug = opt.onDebug || null;
+
+  // ---- protocol constants (must match encode.py) ----
+  const BW = 2000, N = 128, OS = 4, FB = BW * OS, SL = N * OS;   // 8 kHz complex baseband, 512 samples per chirp
+  const PRE_UP = 5, NPAR = 6, MAXLEN = 8;
+  // ---- receiver tuning ----
+  const DET_WIN = 3;          // preamble windows integrated by the detector
+  const DET_THR = 14;         // detector threshold (sum of DET_WIN noise-normalised bin powers)
+  const SFD_THR = 16;         // preamble + SFD energy needed to accept a lock
+  const COMBINE_MAX = 3;      // earlier failed frames that may be soft-combined
+  const HIST_AGE = 12 * FB;   // ...if not older than this (baseband samples)
+  const RAKE = 24;            // max multipath spread handled, in chips (24 chips = 12 ms)
+  const NSYM = []; for (let L = 1; L <= MAXLEN; L++) NSYM.push(Math.ceil((3 + 8 * L + 16) / 7) + NPAR);
+  const NMAX = NSYM[MAXLEN - 1];
+
+  // ---- GF(128) and Reed-Solomon (fcr = 0, generator roots a^0..a^5) ----
+  const gexp = new Uint8Array(512), glog = new Int16Array(128);
+  { let x = 1; for (let i = 0; i < 127; i++) { gexp[i] = x; glog[x] = i; x <<= 1; if (x & 0x80) x ^= 0x89; }
+    for (let i = 127; i < 512; i++) gexp[i] = gexp[i % 127]; }
+  const gmul = (a, b) => (a && b) ? gexp[glog[a] + glog[b]] : 0;
+  const gdiv = (a, b) => a ? gexp[glog[a] + 127 - glog[b]] : 0;
+  const gpow = e => gexp[((e % 127) + 127) % 127];
+  function peval(p, x) { let y = 0; for (let i = p.length - 1; i >= 0; i--) y = gmul(y, x) ^ p[i]; return y; }  // low-first
+  function pmul(a, b) { const r = new Array(a.length + b.length - 1).fill(0);
+    for (let i = 0; i < a.length; i++) if (a[i]) for (let j = 0; j < b.length; j++) r[i + j] ^= gmul(a[i], b[j]); return r; }
+
+  // r: codeword, r[0] = highest power (first symbol sent).  erase: indices into r.
+  // Returns { cw, nerr } or null.  Corrects nerr errors + erasures with 2*nerr + ne <= NPAR.
+  function rsDecode(r, erase) {
+    const n = r.length, S = new Array(NPAR);
+    let bad = false;
+    for (let j = 0; j < NPAR; j++) { const a = gpow(j); let y = 0; for (let i = 0; i < n; i++) y = gmul(y, a) ^ r[i]; S[j] = y; if (y) bad = true; }
+    if (!bad) return { cw: r.slice(), nerr: 0, nfix: 0 };
+    const ne = erase.length;
+    if (ne > NPAR) return null;
+    let G = [1];
+    for (const i of erase) G = pmul(G, [1, gpow(n - 1 - i)]);
+    const T = pmul(S, G).slice(0, NPAR);
+    // Berlekamp-Massey on the Forney syndromes T[ne..]
+    let C = [1], B = [1], L = 0, m = 1, b = 1;
+    for (let k = 0; k < NPAR - ne; k++) {
+      let d = T[ne + k];
+      for (let i = 1; i <= L; i++) d ^= gmul(C[i] || 0, T[ne + k - i]);
+      if (!d) { m++; continue; }
+      const coef = gdiv(d, b), Tc = C.slice();
+      while (C.length < B.length + m) C.push(0);
+      for (let i = 0; i < B.length; i++) C[i + m] ^= gmul(coef, B[i]);
+      if (2 * L <= k) { L = k + 1 - L; B = Tc; b = d; m = 1; } else m++;
+    }
+    while (C.length > 1 && !C[C.length - 1]) C.pop();
+    if (C.length - 1 !== L || 2 * L + ne > NPAR) return null;
+    const Psi = pmul(C, G);
+    const Om = pmul(S, Psi).slice(0, NPAR);
+    const dPsi = Psi.map((c, k) => (k & 1) ? c : 0).slice(1);
+    const out = r.slice(); let roots = 0;
+    for (let i = 0; i < n; i++) {
+      const X = gpow(n - 1 - i), Xi = gpow(-(n - 1 - i));
+      if (peval(Psi, Xi)) continue;
+      roots++;
+      const den = peval(dPsi, Xi);
+      if (!den) return null;
+      out[i] ^= gmul(X, gdiv(peval(Om, Xi), den));
+    }
+    if (roots !== Psi.length - 1) return null;
+    for (let j = 0; j < NPAR; j++) { const a = gpow(j); let y = 0; for (let i = 0; i < n; i++) y = gmul(y, a) ^ out[i]; if (y) return null; }
+    return { cw: out, nerr: L, nfix: L + ne };
+  }
+
+  function crc16(bytes) {
+    let c = 0xFFFF;
+    for (const v of bytes) { c ^= v << 8; for (let i = 0; i < 8; i++) c = (c & 0x8000) ? ((c << 1) ^ 0x1021) & 0xFFFF : (c << 1) & 0xFFFF; }
+    return c;
+  }
+  const whiten = i => (i * 89 + 41) & 127;
+
+  // codeword (dewhitened, corrected) -> payload bytes or null
+  function unpack(cw, L) {
+    const k = cw.length - NPAR, bits = [];
+    for (let i = 0; i < k; i++) for (let b = 6; b >= 0; b--) bits.push((cw[i] >> b) & 1);
+    const take = (o, w) => { let v = 0; for (let i = 0; i < w; i++) v = (v << 1) | bits[o + i]; return v; };
+    if (take(0, 3) + 1 !== L) return null;
+    const pay = []; for (let i = 0; i < L; i++) pay.push(take(3 + 8 * i, 8));
+    const crc = take(3 + 8 * L, 16);
+    for (let i = 3 + 8 * L + 16; i < bits.length; i++) if (bits[i]) return null;
+    return crc16([L].concat(pay)) === crc ? pay : null;
+  }
+
+  // ---- FFT 512 ----
+  const FN = SL, fcos = new Float64Array(FN / 2), fsin = new Float64Array(FN / 2), rev = new Uint16Array(FN);
+  for (let i = 0; i < FN / 2; i++) { fcos[i] = Math.cos(2 * Math.PI * i / FN); fsin[i] = -Math.sin(2 * Math.PI * i / FN); }
+  for (let i = 0, j = 0; i < FN; i++) { rev[i] = j; let bit = FN >> 1; while (j & bit) { j ^= bit; bit >>= 1; } j |= bit; }
+  const wr = new Float64Array(FN), wi = new Float64Array(FN);
+  function fft() {
+    for (let i = 0; i < FN; i++) { const j = rev[i]; if (j > i) { let t = wr[i]; wr[i] = wr[j]; wr[j] = t; t = wi[i]; wi[i] = wi[j]; wi[j] = t; } }
+    for (let size = 2; size <= FN; size <<= 1) {
+      const h = size >> 1, st = FN / size;
+      for (let s = 0; s < FN; s += size) for (let k = 0; k < h; k++) {
+        const c = fcos[k * st], sn = fsin[k * st], a = s + k, b = a + h;
+        const tr = wr[b] * c - wi[b] * sn, ti = wr[b] * sn + wi[b] * c;
+        wr[b] = wr[a] - tr; wi[b] = wi[a] - ti; wr[a] += tr; wi[a] += ti;
+      }
+    }
+  }
+
+  // ---- chirp references at the 8 kHz baseband (conjugated) ----
+  const upR = new Float64Array(SL), upI = new Float64Array(SL), dnR = new Float64Array(SL), dnI = new Float64Array(SL);
+  for (let n = 0; n < SL; n++) {
+    const t = n / FB, T = N / BW, ph = 2 * Math.PI * (-BW / 2 * t + BW / (2 * T) * t * t);
+    upR[n] = Math.cos(ph); upI[n] = -Math.sin(ph); dnR[n] = Math.cos(ph); dnI[n] = Math.sin(ph);
+  }
+
+  // ---- front end: mixer + windowed-sinc resampler to 8 kHz complex ----
+  const ratio = fs / FB, H = Math.ceil(0.003 * fs), NP = 64, cutHz = 1500;
+  const taps = [];
+  for (let p = 0; p < NP; p++) {
+    const t = new Float32Array(2 * H), fr = p / NP;
+    for (let j = 0; j < 2 * H; j++) {
+      const tau = fr + H - 1 - j, x = 2 * cutHz / fs * tau;
+      const sinc = x === 0 ? 1 : Math.sin(Math.PI * x) / (Math.PI * x);
+      const w = Math.abs(tau) >= H ? 0 : 0.42 + 0.5 * Math.cos(Math.PI * tau / H) + 0.08 * Math.cos(2 * Math.PI * tau / H);
+      t[j] = 2 * cutHz / fs * sinc * w;
+    }
+    taps.push(t);
+  }
+  const MCAP = 1 << 15;
+  const mRe = new Float32Array(MCAP), mIm = new Float32Array(MCAP);
+  let mBase = -H, mLen = H;                     // pre-padded with H zeros
+  let pr = 1, pi = 0; const rr = Math.cos(-2 * Math.PI * (fLow + BW / 2) / fs), ri = Math.sin(-2 * Math.PI * (fLow + BW / 2) / fs);
+  let nIn = 0, kOut = 0;
+  const BCAP = 1 << 16;
+  const bRe = new Float32Array(BCAP), bIm = new Float32Array(BCAP);
+  let bBase = 0, bLen = 0;
+  let levelPow = 1e-12;
+
+  // ---- receiver state ----
+  let detHist = [], nextDet = SL, jobs = [], hist = [], recent = [];
+  const noiseBand = new Float64Array(16).fill(1e-12);
+  let specMax = 0, lastOk = null;   // peak of the last spectrum() call
+  let lastPre = null, stats = { frames: 0, ok: 0, crcFail: 0 };
+
+  function spectrum(start, refR, refI, out) {
+    for (let n = 0; n < SL; n++) {
+      const k = start + n - bBase, a = bRe[k], b = bIm[k];
+      wr[n] = a * refR[n] - b * refI[n]; wi[n] = a * refI[n] + b * refR[n];
+    }
+    fft();
+    for (let k = 0; k < N; k++) {
+      const j = (k + FN - N) & (FN - 1), xr = wr[k] + wr[j], xi = wi[k] + wi[j];
+      out[k] = xr * xr + xi * xi;
+    }
+    const s = Array.from(out).sort((a, b) => a - b);
+    const nf = Math.max(1e-20, s[N >> 1] / Math.LN2);
+    let mx = 0;
+    for (let k = 0; k < N; k++) { out[k] /= nf; if (out[k] > mx) mx = out[k]; }
+    specMax = mx;
+    return nf;
+  }
+  function bandProfile(start) {           // raw power per 125 Hz slice (16 slices across the band)
+    for (let n = 0; n < SL; n++) { const k = start + n - bBase; wr[n] = bRe[k]; wi[n] = bIm[k]; }
+    fft();
+    const out = new Float64Array(16);
+    for (let s = 0; s < 16; s++) { let a = 0; for (let q = 0; q < 8; q++) { const j = (FN - 64 + s * 8 + q) & (FN - 1); a += wr[j] * wr[j] + wi[j] * wi[j]; } out[s] = a / (SL * SL); }
+    return out;
+  }
+
+  function detect(ws) {
+    const P = new Float32Array(N);
+    spectrum(ws, upR, upI, P); P.mx = specMax;
+    detHist.push(P); if (detHist.length > DET_WIN) detHist.shift();
+    const bp = bandProfile(ws);
+    let tot = 0; for (let s = 0; s < 16; s++) tot += bp[s];
+    levelPow = tot;
+    if (!jobs.length) for (let s = 0; s < 16; s++) noiseBand[s] = 0.95 * noiseBand[s] + 0.05 * bp[s];
+    if (detHist.length < DET_WIN) return;
+    // each window may contribute at most DET_THR/2, so a lock needs >= 2 consistent windows
+    const S = new Float32Array(N), G = new Float32Array(N), C = DET_THR / 2;
+    for (const h of detHist) for (let k = 0; k < N; k++) { S[k] += Math.min(h[k], C); G[k] += Math.log(1 + h[k]); }
+    let d = 0; for (let k = 1; k < N; k++) if (G[k] > G[d]) d = k;
+    if (S[d] < DET_THR) return;
+    // the preamble bin must be within 10 dB of each window's own peak (rejects strong data chirps' sidelobes)
+    for (const h of detHist) if (Math.max(h[d], h[(d + 1) % N], h[(d + N - 1) % N]) < 0.1 * h.mx) return;
+    const h0 = detHist[DET_WIN - 1];
+    const a1 = Math.sqrt(h0[(d + N - 1) % N]), a2 = Math.sqrt(h0[d]), a3 = Math.sqrt(h0[(d + 1) % N]);
+    let delta = d + (a3 > a1 ? a3 / (a2 + a3) : -a1 / (a1 + a2));
+    if (delta < 0) delta += N;
+    const b = Math.round(ws - OS * delta);
+    for (const r of recent) { const dd = ((b - r) % SL + SL) % SL; if (dd <= 3 || dd >= SL - 3) if (b - r < (PRE_UP + 3) * SL) return; }
+    recent.push(b); if (recent.length > 8) recent.shift();
+    if (jobs.length >= 6) { const i = jobs.findIndex(j => j.state === 'sfd'); jobs.splice(i < 0 ? 0 : i, 1); }
+    jobs.push({ b, state: 'sfd', vecs: [], t0: nIn });
+  }
+
+  function peakNear(P, c, w) { let m = 0; for (let k = -w; k <= w; k++) m = Math.max(m, P[(c + k + N) % N]); return m; }
+
+  function runJob(job, avail) {
+    if (job.state === 'sfd') {
+      const m0 = -2, m1 = PRE_UP + 2;
+      if (job.b + (m1 + 1) * SL + 8 > avail) return true;
+      if (job.b + m0 * SL - 8 < bBase) return false;
+      const Pu = {}, Pd = {}, P = new Float32Array(N);
+      for (let m = m0; m <= m1; m++) {   // a chirp counts only if its bin is within 10 dB of that window's peak
+        spectrum(job.b + m * SL, upR, upI, P); Pu[m] = peakNear(P, 0, 1); if (Pu[m] < 0.1 * specMax) Pu[m] = 0;
+        spectrum(job.b + m * SL, dnR, dnI, P); Pd[m] = peakNear(P, 0, 2); if (Pd[m] < 0.1 * specMax) Pd[m] = 0;
+      }
+      const cl = v => Math.min(v, 8);
+      let best = null, bs = -1e9;
+      for (let m = m0 + 2; m < m1; m++) {
+        const s = cl(Pd[m]) + cl(Pd[m + 1]) + cl(Pu[m - 1]) + cl(Pu[m - 2]) - cl(Pu[m]) - cl(Pu[m + 1]);
+        if (s > bs) { bs = s; best = m; }
+      }
+      const e = cl(Pd[best]) + cl(Pd[best + 1]) + cl(Pu[best - 1]) + cl(Pu[best - 2]);
+      if (e < SFD_THR || Pd[best] + Pd[best + 1] < Pu[best] + Pu[best + 1]) return false;
+      // fine timing: shift (in 1/4 chips) that best concentrates the last 2 up- and both down-chirps in bin 0
+      let sh = 0, sm = -1;
+      for (let s = -8; s <= 8; s++) {
+        let v = 0;
+        for (const m of [best - 2, best - 1]) { spectrum(job.b + m * SL + s, upR, upI, P); v += P[0]; }
+        for (const m of [best, best + 1]) { spectrum(job.b + m * SL + s, dnR, dnI, P); v += P[0]; }
+        if (v > sm) { sm = v; sh = s; }
+      }
+      job.b += sh;
+      job.ds = job.b + (best + 2) * SL; job.sfd = e; job.state = 'data';
+      // multipath (RAKE) profile from the preamble: an echo D chips late shows up D bins below the
+      // main peak in every chirp.  Keep taps within +-RAKE bins that are clearly above the noise.
+      const avg = new Float32Array(N); let nw = 0;
+      for (let m = best - 3; m <= best - 1; m++) {
+        if (m < m0 || Pu[m] === 0) continue;
+        spectrum(job.b + m * SL, upR, upI, P); for (let k = 0; k < N; k++) avg[k] += P[k]; nw++;
+      }
+      const taps = [];
+      if (nw) {
+        const p0 = avg[0] / nw - 1;
+        for (let d = -RAKE; d <= RAKE; d++) {
+          const v = avg[(d + N) % N] / nw - 1;
+          if (d === 0 || (v >= 0.2 * p0 && v >= 3)) taps.push([d, Math.max(v, 1e-3)]);
+        }
+      }
+      if (!taps.length) taps.push([0, 1]);
+      const tw = taps.reduce((a, t) => a + t[1], 0);
+      job.rake = taps.map(t => [t[0], t[1] / tw]);
+      for (const o of jobs) if (o !== job && o.state === 'data' && Math.abs(o.ds - job.ds) <= 6) return false;
+      const pre = new Float64Array(16);
+      for (const m of [best - 1, best - 2]) { const bp = bandProfile(job.b + m * SL); for (let s = 0; s < 16; s++) pre[s] += bp[s] / 2; }
+      job.pre = pre;
+    }
+    while (job.ds + (job.vecs.length + 1) * SL <= avail) {
+      const P = new Float32Array(N);
+      spectrum(job.ds + job.vecs.length * SL, upR, upI, P);
+      let Q = P;
+      if (job.rake.length > 1) {          // RAKE: weighted sum of the bins where this symbol's echoes land
+        Q = new Float32Array(N);
+        for (const [d, w] of job.rake) for (let k = 0; k < N; k++) Q[k] += w * P[(k + d + N) % N];
+      }
+      job.vecs.push(Q);
+      const cnt = job.vecs.length, L = NSYM.indexOf(cnt) + 1;
+      if (L > 0 && attempt(job, L, cnt)) return false;
+      if (cnt >= NMAX) { finish(job, null); return false; }
+    }
+    return true;
+  }
+
+  function decide(vecs, cnt) {
+    const hard = new Array(cnt), rel = new Array(cnt);
+    for (let i = 0; i < cnt; i++) {
+      const P = vecs[i]; let b1 = 0, b2 = -1;
+      for (let k = 1; k < N; k++) if (P[k] > P[b1]) b1 = k;
+      for (let k = 0; k < N; k++) if (k !== b1 && (b2 < 0 || P[k] > P[b2])) b2 = k;
+      hard[i] = b1; rel[i] = P[b1] - P[b2];
+    }
+    return { hard, rel };
+  }
+
+  function decodeVecs(vecs, cnt, L) {
+    const { hard, rel } = decide(vecs, cnt);
+    const r = hard.map((v, i) => (v - whiten(i) + 128) & 127);
+    const order = rel.map((v, i) => i).sort((a, b) => rel[a] - rel[b]);
+    const tries = fecMode === 'soft' ? [0, 2, 4, 6] : [0];
+    for (const ne of tries) {
+      let res;
+      if (fecMode === 'none') { res = rsDecode(r, []); if (res && res.nfix) res = null; }
+      else res = rsDecode(r, order.slice(0, ne));
+      if (!res) continue;
+      const pay = unpack(res.cw, L);
+      if (pay) return { pay, nfix: res.nfix, nerase: ne, hard, rel };
+    }
+    return { pay: null, hard, rel };
+  }
+
+  function attempt(job, L, cnt) {
+    let res = decodeVecs(job.vecs, cnt, L), used = 1;
+    if (!res.pay && useCombine) {
+      const now = job.ds, h = hist.filter(e => now - e.t < HIST_AGE).slice(-COMBINE_MAX);
+      if (h.length) {
+        const sum = [];
+        for (let i = 0; i < cnt; i++) { const s = Float32Array.from(job.vecs[i]); for (const e of h) { const v = e.vecs[i]; for (let k = 0; k < N; k++) s[k] += v[k]; } sum.push(s); }
+        const r2 = decodeVecs(sum, cnt, L);
+        if (r2.pay) { res = r2; used = 1 + h.length; }
+      }
+    }
+    if (!res.pay) { job.last = res; job.lastL = L; return false; }
+    finish(job, res, L, used);
+    return true;
+  }
+
+  function finish(job, res, L, used) {
+    stats.frames++;
+    if (res) { stats.ok++; hist = []; }
+    else { stats.crcFail++; hist.push({ vecs: job.vecs, t: job.ds }); if (hist.length > COMBINE_MAX) hist.shift(); }
+    lastPre = job.pre || lastPre;
+    const info = res || job.last || {};
+    if (onDebug) onDebug({
+      type: 'frame', ok: !!res, L: L || job.lastL || 0, combined: used || 0,
+      nfix: res ? res.nfix : 0, nerase: res ? res.nerase : 0, sfd: job.sfd,
+      symbols: info.hard || [], rel: info.rel || [], pre: job.pre, rake: job.rake, noise: Array.from(noiseBand), stats: Object.assign({}, stats)
+    });
+    if (res) {
+      const key = res.pay.join(',');
+      if (lastOk && lastOk.key === key && Math.abs(job.ds - lastOk.ds) < NMAX * SL) return;   // same frame, other path
+      lastOk = { key, ds: job.ds };
+      const bytes = new Uint8Array(res.pay); let text;
+      try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); if (/[\u0000-\u001f]/.test(text)) throw 0; }
+      catch (e) { text = Array.from(bytes, v => v.toString(16).padStart(2, '0')).join(' '); }
+      onMessage(text, bytes, { t: nIn / fs, combined: used, nfix: res.nfix, L });
+    }
+  }
+
+  function work() {
+    const avail = bBase + bLen;
+    while (avail >= nextDet) { detect(nextDet - SL); nextDet += SL; }
+    jobs = jobs.filter(j => runJob(j, avail));
+  }
+
+  function process(x) {
+    // mixer -> mixed buffer
+    if (mLen + x.length > MCAP) {
+      const keep = 2 * H + 4, i0 = Math.floor(kOut * ratio) - H - mBase - 2;   // first still-needed index
+      const drop = Math.max(0, Math.min(i0, mLen - keep));
+      mRe.copyWithin(0, drop, mLen); mIm.copyWithin(0, drop, mLen); mBase += drop; mLen -= drop;
+    }
+    for (let i = 0; i < x.length; i++) {
+      const v = x[i]; mRe[mLen] = v * pr; mIm[mLen] = v * pi; mLen++;
+      const t = pr * rr - pi * ri; pi = pr * ri + pi * rr; pr = t;
+    }
+    nIn += x.length;
+    const g = 1 / Math.hypot(pr, pi); pr *= g; pi *= g;
+    // resampler -> baseband buffer
+    for (;;) {
+      const t = kOut * ratio; let i0 = Math.floor(t), p = Math.round((t - i0) * NP);
+      if (p === NP) { p = 0; i0++; }
+      const s0 = i0 - H + 1 - mBase;
+      if (s0 + 2 * H > mLen) break;
+      const tp = taps[p]; let ar = 0, ai = 0;
+      for (let j = 0; j < 2 * H; j++) { ar += mRe[s0 + j] * tp[j]; ai += mIm[s0 + j] * tp[j]; }
+      if (bLen >= BCAP) { const d = BCAP >> 1; bRe.copyWithin(0, d); bIm.copyWithin(0, d); bBase += d; bLen -= d; }
+      bRe[bLen] = ar; bIm[bLen] = ai; bLen++; kOut++;
+    }
+    work();
+  }
+
+  return {
+    process,
+    get level() { return 10 * Math.log10(levelPow + 1e-12); },
+    get noiseBand() { return noiseBand; },
+    get lastPreamble() { return lastPre; },
+    get stats() { return stats; },
+    _test: { rsDecode, unpack, crc16 },
+  };
+}
+// ==MODEM-END==
+</script>
+
 <script>
 {
-  // ---- Modem settings: must match encode.py ----
-  let F0 = 18000; const STEP = 100, NT = 17;   // tone 0 = START, 1..16 = nibble 0..15
-  const WIN_S = 0.020, HOP_S = 0.005;           // analysis window / hop
-  const RATIO = 5;                              // peak must be this many times the other tones
-  const FLOOR = 0.00008;                        // minimum tone amplitude (≈ -82 dBFS)
-  const MIN_FRAMES = 3, MIN_START = 12, END_GAP = 2, TIMEOUT = 60;
-
   const btn = document.getElementById('btn');
   const statusEl = document.getElementById('status');
   const lvl = document.getElementById('lvl');
   const logEl = document.getElementById('log');
   const ok = document.getElementById('ok');
   const msgEl = document.getElementById('msg');
-  const setStatus = t => { statusEl.textContent = t; };
-
-  let ctx = null, stream = null, proc = null, wakeLock = null, analyser = null;
   const f0Sel = document.getElementById('f0');
   const spec = document.getElementById('spec'), sctx = spec.getContext('2d');
-  try { const v = localStorage.getItem('us-f0'); if (v) f0Sel.value = v; } catch (e) {}
+  const dbg = document.getElementById('dbg'), bandsCv = document.getElementById('bands'), bctx = bandsCv.getContext('2d');
+  const symsEl = document.getElementById('syms'), dbgTxt = document.getElementById('dbgtxt');
+  const setStatus = t => { statusEl.textContent = t; };
+  const params = new URLSearchParams(location.search);
+
+  let ctx = null, stream = null, proc = null, wakeLock = null, analyser = null, rx = null;
+  let listening = false, paused = false, fLow = 17650;
+  try { const v = localStorage.getItem('us-band'); if (v && [...f0Sel.options].some(o => o.value === v)) f0Sel.value = v; } catch (e) {}
+  if (params.get('band')) f0Sel.value = params.get('band');
+  fLow = +f0Sel.value;
+  if (params.has('debug')) dbg.open = true;
   f0Sel.addEventListener('change', () => {
-    F0 = +f0Sel.value; try { localStorage.setItem('us-f0', f0Sel.value); } catch (e) {}
-    if (ctx) { setup(ctx.sampleRate); run = { k: -1, n: 0, miss: 0 }; pkt = null; }
+    fLow = +f0Sel.value; try { localStorage.setItem('us-band', f0Sel.value); } catch (e) {}
+    if (ctx) makeRx();
   });
-  F0 = +f0Sel.value;
-  let listening = false, paused = false;
-  let N, HOP, win, winSum, coef, buf, bufLen;
-  let run = { k: -1, n: 0, miss: 0 }, pkt = null, idle = 0, level = 0;
 
-  function crc8(bytes) {
-    let c = 0;
-    for (const b of bytes) { c ^= b; for (let i = 0; i < 8; i++) c = c & 0x80 ? ((c << 1) ^ 0x07) & 0xFF : (c << 1) & 0xFF; }
-    return c;
-  }
+  // results for automated tests
+  window.__rx = { messages: [], frames: [], started: false, sampleRate: 0, samples: 0, level: -120, peak: 0 };
 
-  function setup(fs) {
-    N = Math.round(WIN_S * fs); HOP = Math.round(HOP_S * fs);
-    win = new Float32Array(N); winSum = 0;
-    for (let i = 0; i < N; i++) { win[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (N - 1)); winSum += win[i]; }
-    coef = new Float32Array(NT);
-    for (let k = 0; k < NT; k++) coef[k] = 2 * Math.cos(2 * Math.PI * (F0 + STEP * k) / fs);
-    buf = new Float32Array(N + 8192); bufLen = 0;
-  }
-
-  // One analysis frame -> detected tone index, or -1
-  function analyse(off) {
-    const amps = new Float32Array(NT);
-    for (let k = 0; k < NT; k++) {
-      let s1 = 0, s2 = 0; const c = coef[k];
-      for (let i = 0; i < N; i++) { const s0 = buf[off + i] * win[i] + c * s1 - s2; s2 = s1; s1 = s0; }
-      amps[k] = 2 * Math.sqrt(Math.max(0, s1 * s1 + s2 * s2 - c * s1 * s2)) / winSum;
-    }
-    let best = 0;
-    for (let k = 1; k < NT; k++) if (amps[k] > amps[best]) best = k;
-    let rest = 0; for (let k = 0; k < NT; k++) if (k !== best) rest += amps[k];
-    rest /= (NT - 1);
-    level = Math.max(level * 0.9, amps[best]);
-    return (amps[best] > FLOOR && amps[best] > RATIO * rest) ? best : -1;
-  }
-
-  // Group frames into tone symbols
-  function step(k) {
-    if (k >= 0 && k === run.k) { run.n++; run.miss = 0; return; }
-    if (k < 0 && run.k >= 0 && ++run.miss < END_GAP) return;
-    if (run.k >= 0) symbol(run.k, run.n);
-    run = k >= 0 ? { k, n: 1, miss: 0 } : { k: -1, n: 0, miss: 0 };
-    if (k < 0 && pkt && ++idle > TIMEOUT) pkt = null;
-  }
-
-  // Turn symbols into a message
-  function symbol(k, n) {
-    if (n < MIN_FRAMES) return;
-    idle = 0;
-    if (k === 0) { if (n >= MIN_START) pkt = { nib: [] }; return; }
-    if (!pkt) return;
-    pkt.nib.push(k - 1);
-    const nib = pkt.nib;
-    if (nib.length < 2) return;
-    const len = (nib[0] << 4) | nib[1];
-    if (len < 1 || len > 32) { pkt = null; return; }
-    if (nib.length < 2 * (len + 2)) return;
-    const bytes = [];
-    for (let i = 0; i < nib.length; i += 2) bytes.push((nib[i] << 4) | nib[i + 1]);
-    pkt = null;
-    if (crc8(bytes.slice(0, len + 1)) !== bytes[len + 1]) { logEl.textContent = 'یک دریافت خراب رد شد'; return; }
-    onMessage(new TextDecoder().decode(new Uint8Array(bytes.slice(1, len + 1))));
-  }
-
-  function process(input) {
-    if (bufLen + input.length > buf.length) { const nb = new Float32Array(bufLen + input.length + 8192); nb.set(buf.subarray(0, bufLen)); buf = nb; }
-    buf.set(input, bufLen); bufLen += input.length;
-    let off = 0;
-    while (off + N <= bufLen) { const k = analyse(off); if (!paused) step(k); off += HOP; }
-    buf.copyWithin(0, off, bufLen); bufLen -= off;
+  function makeRx() {
+    rx = createReceiver({ sampleRate: ctx.sampleRate, fLow, onMessage, onDebug });
   }
 
   async function start() {
@@ -183,10 +518,11 @@
           throw new Error('اجازه‌ی میکروفون داده نشد. از تنظیمات مرورگر اجازه بده و دوباره امتحان کن.');
         stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       }
-      ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const AC = window.AudioContext || window.webkitAudioContext;
+      ctx = params.get('rate') ? new AC({ sampleRate: +params.get('rate') }) : new AC();   // ?rate= is for tests
       await ctx.resume();
       if (ctx.sampleRate < 40000) throw new Error('نرخ نمونه‌برداری این گوشی پایینه (' + ctx.sampleRate + ' Hz) و فراصوت رو نمی‌گیره.');
-      setup(ctx.sampleRate);
+      makeRx();
       try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}
 
       const src = ctx.createMediaStreamSource(stream);
@@ -195,15 +531,21 @@
       analyser.minDecibels = -120; analyser.maxDecibels = -30;
       src.connect(analyser);
       proc = ctx.createScriptProcessor(2048, 1, 1);
-      proc.onaudioprocess = e => process(e.inputBuffer.getChannelData(0));
+      proc.onaudioprocess = e => {
+        const x = e.inputBuffer.getChannelData(0);
+        window.__rx.samples += x.length;
+        for (let i = 0; i < x.length; i += 7) { const v = Math.abs(x[i]); if (v > window.__rx.peak) window.__rx.peak = v; }
+        if (!paused && rx) { rx.process(x); window.__rx.level = rx.level; }
+      };
       const mute = ctx.createGain(); mute.gain.value = 0;
       src.connect(proc); proc.connect(mute); mute.connect(ctx.destination);
 
       listening = true;
+      window.__rx.started = true; window.__rx.sampleRate = ctx.sampleRate;
       btn.classList.add('listening');
       btn.textContent = 'در حال گوش دادن…';
-      setStatus('صدا رو روی لپ‌تاپ پخش کن');
-      logEl.textContent = 'sampleRate: ' + ctx.sampleRate + ' Hz';
+      setStatus('صدا رو روی فرستنده پخش کن');
+      logEl.textContent = 'sampleRate: ' + ctx.sampleRate + ' Hz · band ' + fLow + '–' + (fLow + 2000) + ' Hz';
       meter();
     } catch (err) {
       setStatus('خطا: ' + (err && err.message ? err.message : err));
@@ -213,11 +555,11 @@
 
   function meter() {
     if (!listening) return;
-    // 0% at about -80 dBFS, 100% at about -20 dBFS
-    const db = 20 * Math.log10(level + 1e-9);
-    lvl.style.width = Math.max(0, Math.min(100, (db + 80) / 60 * 100)) + '%';
-    level *= 0.85;
+    // 0% at about -90 dBFS, 100% at about -30 dBFS (band power)
+    const db = rx ? rx.level : -120;
+    lvl.style.width = Math.max(0, Math.min(100, (db + 90) / 60 * 100)) + '%';
     drawSpec();
+    if (dbg.open) drawBands();
     requestAnimationFrame(meter);
   }
 
@@ -230,7 +572,7 @@
     sctx.clearRect(0, 0, W, H);
     const x = f => (f - lo) / (hi - lo) * W;
     sctx.fillStyle = 'rgba(47,211,138,.12)';
-    sctx.fillRect(x(F0 - 50), 0, x(F0 + STEP * (NT - 1) + 50) - x(F0 - 50), H);
+    sctx.fillRect(x(fLow), 0, x(fLow + 2000) - x(fLow), H);
     sctx.fillStyle = '#4c8dff';
     const a = Math.floor(lo / hz), b = Math.min(bins.length - 1, Math.ceil(hi / hz));
     const bw = Math.max(1, W / (b - a));
@@ -239,11 +581,47 @@
     for (const f of [16000, 17000, 18000, 19000, 20000]) sctx.fillText((f / 1000) + 'k', x(f) + 3, 20);
   }
 
+  // debug: per-slice level of the last preamble vs. noise floor
+  function drawBands() {
+    if (!rx) return;
+    const W = bandsCv.width, H = bandsCv.height, lo = -110, hi = -30;
+    const y = v => H - 18 - Math.max(0, Math.min(1, (10 * Math.log10(v + 1e-15) - lo) / (hi - lo))) * (H - 24);
+    bctx.clearRect(0, 0, W, H);
+    const nb = rx.noiseBand, pre = rx.lastPreamble, bw = W / 16;
+    for (let s = 0; s < 16; s++) {
+      if (pre) { bctx.fillStyle = '#4c8dff'; bctx.fillRect(s * bw + 3, y(pre[s]), bw - 6, H - 18 - y(pre[s])); }
+      bctx.fillStyle = '#8a93a6'; bctx.fillRect(s * bw + 3, y(nb[s]) - 2, bw - 6, 4);
+    }
+    bctx.fillStyle = '#8a93a6'; bctx.font = '16px system-ui';
+    for (let s = 0; s < 16; s += 4) bctx.fillText(((fLow + s * 125) / 1000).toFixed(2) + 'k', s * bw + 2, H - 2);
+    for (const d of [-100, -80, -60, -40]) bctx.fillText(d + ' dB', W - 70, y(10 ** (d / 10)) + 6);
+  }
+
+  function onDebug(ev) {
+    window.__rx.frames.push({ ok: ev.ok, L: ev.L, nfix: ev.nfix, combined: ev.combined });
+    if (!dbg.open) return;
+    symsEl.innerHTML = '';
+    ev.symbols.forEach((v, i) => {
+      const r = 10 * Math.log10(Math.max(ev.rel[i], 0.01) + 1);
+      const s = document.createElement('span');
+      s.textContent = v; s.title = 'margin ' + r.toFixed(1) + ' dB';
+      s.style.background = r > 10 ? '#1f7a4d' : r > 6 ? '#7a6a1f' : '#7a2a2a';
+      symsEl.appendChild(s);
+    });
+    const st = ev.stats;
+    dbgTxt.textContent =
+      (ev.ok ? 'OK' : 'FAIL') + '  len=' + ev.L + '  sfd=' + (ev.sfd || 0).toFixed(1) +
+      '\nRS: ' + (ev.ok ? ev.nfix + ' symbols fixed (' + ev.nerase + ' as erasures)' : 'uncorrectable / CRC fail') +
+      (ev.combined > 1 ? '\nsoft-combined ' + ev.combined + ' frames' : '') +
+      '\nframes: ' + st.frames + '  ok: ' + st.ok + '  failed: ' + st.crcFail +
+      '\nlevel: ' + rx.level.toFixed(1) + ' dBFS';
+  }
+
   function stop() {
     listening = false;
     if (proc) { proc.disconnect(); proc.onaudioprocess = null; proc = null; }
     if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
-    analyser = null;
+    analyser = null; rx = null;
     if (ctx) { ctx.close(); ctx = null; }
     if (wakeLock) { try { wakeLock.release(); } catch (e) {} wakeLock = null; }
     lvl.style.width = '0';
@@ -251,21 +629,27 @@
     btn.textContent = 'شروع گوش دادن';
   }
 
-  function onMessage(text) {
+  function onMessage(text, bytes, meta) {
+    window.__rx.messages.push({ text, t: meta.t, combined: meta.combined, nfix: meta.nfix });
+    if (paused) return;
     paused = true;
     msgEl.textContent = text;
     ok.classList.remove('show'); void ok.offsetWidth; ok.classList.add('show');
     if (navigator.vibrate) navigator.vibrate([80, 60, 80]);
     setStatus('دریافت شد: ' + text);
+    logEl.textContent = 'sampleRate: ' + ctx.sampleRate + ' Hz · ' + (meta.nfix ? meta.nfix + ' symbol(s) corrected' : 'no errors') +
+      (meta.combined > 1 ? ' · combined ' + meta.combined + ' frames' : '');
   }
 
   document.addEventListener('visibilitychange', () => { if (!document.hidden && ctx && ctx.state !== 'running') ctx.resume(); });
   btn.addEventListener('click', () => { listening ? (stop(), setStatus('متوقف شد')) : start(); });
   document.getElementById('again').addEventListener('click', () => {
     ok.classList.remove('show');
-    run = { k: -1, n: 0, miss: 0 }; pkt = null; paused = false;
+    paused = false;
+    if (ctx) makeRx();
     setStatus(listening ? 'در حال گوش دادن…' : 'آماده');
   });
+  if (params.has('autostart')) start();
 }
 </script>
 </body>
