@@ -22,6 +22,10 @@
   .meter label { display:block; font-size:13px; color:var(--dim); margin-bottom:6px; }
   .track { height:10px; background:var(--bar); border-radius:6px; overflow:hidden; }
   #lvl { height:100%; width:0; background:linear-gradient(90deg,#1f6feb,#2fd38a); transition:width .08s; }
+  .band { margin-top:22px; }
+  .band label { display:block; font-size:13px; color:var(--dim); margin-bottom:6px; }
+  select { font:inherit; font-size:16px; padding:8px 12px; border-radius:8px; background:#1b2433; color:var(--ink); border:1px solid var(--bar); direction:ltr; }
+  canvas { width:100%; height:120px; background:#141a24; border-radius:8px; display:block; direction:ltr; }
   #log { margin-top:22px; font-size:12px; color:var(--dim); direction:ltr; max-width:90vw; }
 
   #ok { position:fixed; inset:0; background:rgba(8,12,18,.92); display:none;
@@ -44,9 +48,23 @@
   <button id="btn">شروع گوش دادن</button>
   <div id="status">آماده</div>
 
+  <div class="band">
+    <label for="f0">فرکانس شروع (باید با فایل صوتی یکی باشه)</label>
+    <select id="f0">
+      <option value="17000">17000 Hz (test-17000.wav)</option>
+      <option value="17500">17500 Hz (test-17500.wav)</option>
+      <option value="18000" selected>18000 Hz (test-18000.wav)</option>
+    </select>
+  </div>
+
   <div class="meter">
-    <label>شدت سیگنال در باند ۱۸ تا ۲۰ کیلوهرتز</label>
+    <label>شدت سیگنال پیام</label>
     <div class="track"><div id="lvl"></div></div>
+  </div>
+
+  <div class="meter">
+    <label>طیف ۱۶ تا ۲۱ کیلوهرتز (ناحیه‌ی روشن = باند پیام)</label>
+    <canvas id="spec" width="640" height="160"></canvas>
   </div>
   <div id="log"></div>
 
@@ -59,10 +77,10 @@
 <script>
 {
   // ---- Modem settings: must match encode.py ----
-  const F0 = 18000, STEP = 100, NT = 17;       // tone 0 = START, 1..16 = nibble 0..15
+  let F0 = 18000; const STEP = 100, NT = 17;   // tone 0 = START, 1..16 = nibble 0..15
   const WIN_S = 0.020, HOP_S = 0.005;           // analysis window / hop
-  const RATIO = 6;                              // peak must be this many times the other tones
-  const FLOOR = 0.0004;                         // minimum tone amplitude (≈ -68 dBFS)
+  const RATIO = 5;                              // peak must be this many times the other tones
+  const FLOOR = 0.00008;                        // minimum tone amplitude (≈ -82 dBFS)
   const MIN_FRAMES = 3, MIN_START = 12, END_GAP = 2, TIMEOUT = 60;
 
   const btn = document.getElementById('btn');
@@ -73,7 +91,15 @@
   const msgEl = document.getElementById('msg');
   const setStatus = t => { statusEl.textContent = t; };
 
-  let ctx = null, stream = null, proc = null, wakeLock = null;
+  let ctx = null, stream = null, proc = null, wakeLock = null, analyser = null;
+  const f0Sel = document.getElementById('f0');
+  const spec = document.getElementById('spec'), sctx = spec.getContext('2d');
+  try { const v = localStorage.getItem('us-f0'); if (v) f0Sel.value = v; } catch (e) {}
+  f0Sel.addEventListener('change', () => {
+    F0 = +f0Sel.value; try { localStorage.setItem('us-f0', f0Sel.value); } catch (e) {}
+    if (ctx) { setup(ctx.sampleRate); run = { k: -1, n: 0, miss: 0 }; pkt = null; }
+  });
+  F0 = +f0Sel.value;
   let listening = false, paused = false;
   let N, HOP, win, winSum, coef, buf, bufLen;
   let run = { k: -1, n: 0, miss: 0 }, pkt = null, idle = 0, level = 0;
@@ -164,6 +190,10 @@
       try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}
 
       const src = ctx.createMediaStreamSource(stream);
+      analyser = ctx.createAnalyser();
+      analyser.fftSize = 4096; analyser.smoothingTimeConstant = 0.6;
+      analyser.minDecibels = -120; analyser.maxDecibels = -30;
+      src.connect(analyser);
       proc = ctx.createScriptProcessor(2048, 1, 1);
       proc.onaudioprocess = e => process(e.inputBuffer.getChannelData(0));
       const mute = ctx.createGain(); mute.gain.value = 0;
@@ -187,13 +217,33 @@
     const db = 20 * Math.log10(level + 1e-9);
     lvl.style.width = Math.max(0, Math.min(100, (db + 80) / 60 * 100)) + '%';
     level *= 0.85;
+    drawSpec();
     requestAnimationFrame(meter);
+  }
+
+  function drawSpec() {
+    if (!analyser) return;
+    const bins = new Uint8Array(analyser.frequencyBinCount);
+    analyser.getByteFrequencyData(bins);
+    const hz = ctx.sampleRate / analyser.fftSize, lo = 16000, hi = 21000;
+    const W = spec.width, H = spec.height;
+    sctx.clearRect(0, 0, W, H);
+    const x = f => (f - lo) / (hi - lo) * W;
+    sctx.fillStyle = 'rgba(47,211,138,.12)';
+    sctx.fillRect(x(F0 - 50), 0, x(F0 + STEP * (NT - 1) + 50) - x(F0 - 50), H);
+    sctx.fillStyle = '#4c8dff';
+    const a = Math.floor(lo / hz), b = Math.min(bins.length - 1, Math.ceil(hi / hz));
+    const bw = Math.max(1, W / (b - a));
+    for (let i = a; i <= b; i++) { const h = bins[i] / 255 * H; sctx.fillRect(x(i * hz), H - h, bw, h); }
+    sctx.fillStyle = '#8a93a6'; sctx.font = '20px system-ui';
+    for (const f of [16000, 17000, 18000, 19000, 20000]) sctx.fillText((f / 1000) + 'k', x(f) + 3, 20);
   }
 
   function stop() {
     listening = false;
     if (proc) { proc.disconnect(); proc.onaudioprocess = null; proc = null; }
     if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+    analyser = null;
     if (ctx) { ctx.close(); ctx = null; }
     if (wakeLock) { try { wakeLock.release(); } catch (e) {} wakeLock = null; }
     lvl.style.width = '0';
