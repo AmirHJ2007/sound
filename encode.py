@@ -1,6 +1,7 @@
 """Near-ultrasonic chirp (CSS) encoder -> 16-bit WAV.  Protocol v2, see PROTOCOL.md.
 
 Usage: python3 encode.py MESSAGE out.wav [amp=0.8] [rate=48000] [repeats=10] [noise=0] [start_hz=17650]
+       python3 encode.py --cafe ID --key HEX --counter N out.wav [amp rate repeats noise start_hz]
 
   MESSAGE   1..8 bytes of UTF-8 text (or hex:0a1b2c3d for raw bytes)
   amp       peak amplitude 0..1
@@ -9,11 +10,16 @@ Usage: python3 encode.py MESSAGE out.wav [amp=0.8] [rate=48000] [repeats=10] [no
   noise     white-noise std added for testing (0 = none)
   start_hz  low edge of the 2 kHz chirp band: 17600 .. 17800 (receiver must match)
 
+  --cafe/--key/--counter build the 8-byte loyalty payload v1 (PROTOCOL.md section 8) the
+  way the ESP32 does: cafe ID, counter & 0xFFFF, first 4 bytes of
+  HMAC-SHA256(key, 0x01 || cafe ID || 32-bit counter).  KEY is 32 hex digits; use
+  --key - to read it from stdin (keeps it out of your shell history).
+
 Frame = 5 up-chirps + 2 down-chirps + RS(n, n-6) codeword over GF(128), one 7-bit
 symbol per 64 ms chirp.  The synthesis is a phase-continuous NCO, so it ports
 directly to an ESP32 (see PROTOCOL.md section 6).
 """
-import sys, wave
+import sys, wave, hmac, hashlib, struct
 import numpy as np
 
 BW = 2000.0               # chirp bandwidth, Hz
@@ -128,6 +134,42 @@ def synth(plan, fs, f_low=F_LOW_DEFAULT, amp=0.8):
     return amp * env * np.sin(phase)
 
 
+def loyalty_payload(cafe_id: int, key: bytes, counter: int) -> bytes:
+    """Loyalty payload v1: cafe ID (2 B BE) | counter & 0xFFFF (2 B BE) | MAC (4 B)."""
+    if not 0 <= cafe_id <= 0xFFFF:
+        raise ValueError("cafe ID must be 0..65535")
+    if not 0 <= counter <= 0xFFFFFFFF:
+        raise ValueError("counter must be 0..4294967295")
+    if len(key) != 16:
+        raise ValueError("key must be 16 bytes (32 hex digits)")
+    mac = hmac.new(key, struct.pack(">BHI", 1, cafe_id, counter), hashlib.sha256).digest()[:4]
+    return struct.pack(">HH", cafe_id, counter & 0xFFFF) + mac
+
+
+def split_loyalty_args(argv):
+    """Pulls --cafe/--key/--counter out of argv; returns (payload or None, remaining args)."""
+    opts, rest, i = {}, [], 0
+    while i < len(argv):
+        if argv[i] in ("--cafe", "--key", "--counter"):
+            if i + 1 >= len(argv):
+                sys.exit(argv[i] + " needs a value")
+            opts[argv[i][2:]] = argv[i + 1]
+            i += 2
+        else:
+            rest.append(argv[i])
+            i += 1
+    if not opts:
+        return None, rest
+    if set(opts) != {"cafe", "key", "counter"}:
+        sys.exit("--cafe, --key and --counter must be given together")
+    key_hex = sys.stdin.readline().strip() if opts["key"] == "-" else opts["key"]
+    try:
+        key = bytes.fromhex(key_hex)
+        return loyalty_payload(int(opts["cafe"], 0), key, int(opts["counter"], 0)), rest
+    except ValueError as e:
+        sys.exit("bad loyalty payload arguments: " + str(e))
+
+
 def parse_message(msg: str) -> bytes:
     return bytes.fromhex(msg[4:]) if msg.startswith("hex:") else msg.encode("utf-8")
 
@@ -143,16 +185,21 @@ def transmission(payload: bytes, fs=48000, amp=0.8, repeats=10, f_low=F_LOW_DEFA
 
 
 def main():
-    if len(sys.argv) < 3:
+    payload, args = split_loyalty_args(sys.argv[1:])
+    if payload is None:
+        if len(args) < 2:
+            print(__doc__)
+            sys.exit(1)
+        payload, args = parse_message(args[0]), args[1:]
+    elif len(args) < 1:
         print(__doc__)
         sys.exit(1)
-    payload = parse_message(sys.argv[1])
-    out = sys.argv[2]
-    amp = float(sys.argv[3]) if len(sys.argv) > 3 else 0.8
-    fs = int(sys.argv[4]) if len(sys.argv) > 4 else 48000
-    reps = int(sys.argv[5]) if len(sys.argv) > 5 else 10
-    noise = float(sys.argv[6]) if len(sys.argv) > 6 else 0.0
-    f_low = float(sys.argv[7]) if len(sys.argv) > 7 else F_LOW_DEFAULT
+    out = args[0]
+    amp = float(args[1]) if len(args) > 1 else 0.8
+    fs = int(args[2]) if len(args) > 2 else 48000
+    reps = int(args[3]) if len(args) > 3 else 10
+    noise = float(args[4]) if len(args) > 4 else 0.0
+    f_low = float(args[5]) if len(args) > 5 else F_LOW_DEFAULT
     if not 17600 <= f_low <= 17800:
         sys.exit("start_hz must be 17600..17800 (band must stay inside 17.6-19.8 kHz)")
     x = transmission(payload, fs, amp, reps, f_low)
@@ -163,7 +210,7 @@ def main():
         w.setnchannels(1); w.setsampwidth(2); w.setframerate(fs)
         w.writeframes((x * 32767).astype("<i2").tobytes())
     nsym = PRE_UP + PRE_DOWN + n_data_symbols(len(payload)) + NPAR
-    print(f"{len(payload)} bytes, frame {nsym} chirps = {nsym * TSYM:.3f}s, "
+    print(f"payload {payload.hex(' ')}: {len(payload)} bytes, frame {nsym} chirps = {nsym * TSYM:.3f}s, "
           f"band {f_low:.0f}-{f_low + BW:.0f} Hz, total {len(x)/fs:.1f}s, peak {np.abs(x).max():.2f}")
 
 

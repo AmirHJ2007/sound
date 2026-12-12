@@ -163,3 +163,90 @@ Open "اطلاعات عیب‌یابی" on the page (or add `?debug` to the URL)
   yellow > 6 dB, red ≤ 6 dB margin over the second-best bin).
 * **FEC**: OK/FAIL, symbols corrected by RS and how many were treated as erasures, number of
   frames soft-combined, and running counts of frames, successes and failures.
+
+## 8. Loyalty payload v1
+
+The café "tap point" (ESP32, `loyalty_tx.ino`) broadcasts an 8-byte payload (frame of 25 chirps, 1.6 s) when the
+cashier presses its button.  The receiver page posts the raw bytes to the server, which alone holds the keys.
+
+### 8.1 Layout
+
+| Bytes | Field | Encoding |
+|---|---|---|
+| 0–1 | cafe ID | uint16 big-endian |
+| 2–3 | counter & 0xFFFF | uint16 big-endian (low 16 bits of the device's 32-bit counter) |
+| 4–7 | MAC | first 4 bytes of `HMAC-SHA256(key, msg)` |
+
+`msg = 0x01 ‖ cafe ID (2 bytes BE) ‖ full counter (4 bytes BE)` — 7 bytes; `0x01` is the payload version.
+Each café has its own random 16-byte key.  The device increments its counter (kept in flash) on every press,
+so many counter values are never redeemed.
+
+Test vectors (key = ASCII `key-cafe-0001-!!`, cafe ID 1):
+
+```
+counter 1         -> 00 01 00 01 bc 4b 0a 84
+counter 2         -> 00 01 00 02 aa e7 ad 88
+counter 65535     -> 00 01 ff ff 8a 56 a5 ae
+counter 65536     -> 00 01 00 00 52 9d d5 30
+counter 65537     -> 00 01 00 01 ef 14 b3 e1
+counter 123456789 -> 00 01 cd 15 73 e7 97 90
+```
+
+`python3 encode.py --cafe 1 --key 6b65792d636166652d303030312d2121 --counter 65537 out.wav` builds the same
+payload and its WAV (`--key -` reads the key from stdin).
+
+### 8.2 Counter reconstruction
+
+The server keeps `last_counter` (uint32) per café: the highest counter ever redeemed.  From the 16 received bits
+it takes the 32-bit value with those low bits that is **nearest to `last_counter`**; at exactly 32768 either way the
+forward value wins, and a value outside 0 … 2³²−1 is never chosen.  The MAC is checked against that full value.
+
+### 8.3 Acceptance rules
+
+A code is accepted only if all of these hold:
+
+1. the café exists (else `unknown_cafe`);
+2. the MAC matches the reconstructed counter, compared in constant time (else `invalid`; if the MAC instead
+   matches the same low bits one wrap earlier, i.e. a genuine but very old code, `too_old`);
+3. `last_counter − 20 < counter ≤ last_counter + 32767` (below: `too_old`).  The 20-code backward window
+   lets two customers redeem out of order; the forward window allows long runs of unredeemed presses;
+4. the counter has not been redeemed before (else `already_used`);
+5. the user has had no stamp at this café within `STAMP_INTERVAL_SEC` (default 3600 s; else `rate_limited`,
+   and the code is **not** consumed).
+
+On success, in one `BEGIN IMMEDIATE` transaction: the counter is recorded as used,
+`last_counter = max(last_counter, counter)`, and a stamp is recorded for the user.  Concurrent submissions of one
+code (even to several server processes sharing the database) therefore give exactly one stamp.  Used counters at
+or below `last_counter − 20` are deleted, because rule 3 already rejects them: at most 20 are kept per café.
+
+Before any key is touched, a user or IP with `INVALID_MAX` (default 10) failed attempts (bad MAC, malformed
+payload, unknown café) within `INVALID_WINDOW_SEC` (default 900 s) gets `rate_limited`.  With a 32-bit MAC this
+makes online guessing hopeless (about 10 guesses per 15 min per IP against 2³² values).
+
+### 8.4 HTTP API
+
+`POST /api/redeem` with `{"payload": "<16 hex digits>"}` and, if the client has one,
+`Authorization: Bearer <user token>`.  A request without a known token creates an anonymous user and the response
+carries `user_token` (the page keeps it in localStorage; the server stores only its SHA-256).  New users are
+limited per IP (`NEW_USER_MAX` per `NEW_USER_WINDOW_SEC`).
+
+| `result` | HTTP | Extra fields |
+|---|---|---|
+| `ok` | 200 | `cafe_id`, `cafe_name`, `counter` (full 32-bit), `stamps` (this user's total at the café) |
+| `invalid` | 422 | — |
+| `already_used` | 409 | `cafe_id`, `cafe_name` |
+| `too_old` | 410 | `cafe_id`, `cafe_name` |
+| `rate_limited` | 429 | `reason` (`stamp`, `invalid`, `new_user`), `retry_after` (s; also the `Retry-After` header) |
+| `unknown_cafe` | 404 | `cafe_id` |
+
+### 8.5 Keys and device resets
+
+Keys live only in the server's SQLite database, which must be outside the repository (`LOYALTY_DB`, default
+`~/.cafe-loyalty/loyalty.db`; the server refuses a path inside the repo).  They are never sent to clients or logged.
+`node src/admin.ts create --name …` makes a key with `crypto.randomBytes` and prints the `CAFE_ID`/`KEY` lines
+for the firmware once.  If a device's flash is wiped, its counter restarts: `admin.ts resync --cafe ID` sets
+`last_counter` back to 0.  Codes broadcast before the wipe with counters up to 32767 then become valid again, so if
+anyone may have recorded them, use `admin.ts rotate-key --cafe ID` instead (new key, counter 0, re-flash).
+
+**Inherent limit.**  The broadcast is a bearer code: anyone in range with the page open can redeem it before the
+intended customer.  The per-user interval caps how many stamps one person can collect this way, but cannot prevent it.

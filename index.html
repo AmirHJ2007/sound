@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>تست گیرنده فراصوت</title>
 <style>
-  :root { --bg:#0e1116; --ink:#f2f4f8; --dim:#8a93a6; --acc:#2fd38a; --bar:#3a4252; }
+  :root { --bg:#0e1116; --ink:#f2f4f8; --dim:#8a93a6; --acc:#2fd38a; --bar:#3a4252; --err:#ff6b6b; }
   * { box-sizing:border-box; }
   body { margin:0; min-height:100vh; background:var(--bg); color:var(--ink);
          font:16px/1.6 system-ui, -apple-system, "Segoe UI", Tahoma, sans-serif;
@@ -43,8 +43,20 @@
   .check path { fill:none; stroke:var(--acc); stroke-width:8; stroke-linecap:round; stroke-linejoin:round;
                 stroke-dasharray:120; stroke-dashoffset:120; animation:draw .4s .5s ease-out forwards; }
   @keyframes draw { to { stroke-dashoffset:0; } }
-  #msg { font-size:28px; font-weight:700; letter-spacing:1px; direction:ltr; opacity:0; transform:translateY(12px); animation:rise .4s .8s forwards; }
+  #msg { font-size:28px; font-weight:700; letter-spacing:1px; unicode-bidi:plaintext; max-width:min(380px,88vw); opacity:0; transform:translateY(12px); animation:rise .4s .8s forwards; }
   @keyframes rise { to { opacity:1; transform:none; } }
+  .cross { width:150px; height:150px; display:none; }
+  .cross circle { fill:none; stroke:var(--err); stroke-width:6; stroke-dasharray:440; stroke-dashoffset:440; animation:draw .6s ease-out forwards; }
+  .cross path { fill:none; stroke:var(--err); stroke-width:8; stroke-linecap:round; stroke-dasharray:60; stroke-dashoffset:60; animation:draw .3s .5s ease-out forwards; }
+  .spin { width:64px; height:64px; border:5px solid var(--bar); border-top-color:var(--acc); border-radius:50%; animation:spin 1s linear infinite; display:none; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  #ok.fail .check, #ok.busy .check, #ok.busy #again { display:none; }
+  #ok.fail .cross, #ok.busy .spin { display:block; }
+  #ok.fail #msg, #ok.busy #msg { font-size:19px; font-weight:600; letter-spacing:0; line-height:1.7; }
+  #ok.busy #msg { animation-delay:0s; }
+  #detail { color:var(--dim); font-size:17px; display:flex; flex-direction:column; gap:6px; opacity:0; animation:rise .4s 1s forwards; }
+  #detail:empty { display:none; }
+  #detail .code { direction:ltr; unicode-bidi:isolate; color:var(--ink); font-size:22px; font-weight:700; letter-spacing:1px; }
   #again { margin-top:8px; padding:12px 28px; border-radius:10px; border:1px solid var(--bar); background:transparent; color:var(--ink); font:inherit; cursor:pointer; }
 </style>
 </head>
@@ -81,11 +93,15 @@
     <canvas id="bands" width="640" height="180"></canvas>
     <div class="sym" id="syms"></div>
     <pre id="dbgtxt">—</pre>
+    <pre id="paytxt">loyalty payload: —</pre>
   </details>
 
   <div id="ok">
     <svg class="check" viewBox="0 0 150 150"><circle cx="75" cy="75" r="68"/><path d="M45 78 L67 99 L106 56"/></svg>
+    <svg class="cross" viewBox="0 0 150 150"><circle cx="75" cy="75" r="68"/><path d="M52 52 L98 98 M98 52 L52 98"/></svg>
+    <div class="spin"></div>
     <div id="msg"></div>
+    <div id="detail"></div>
     <button id="again">دوباره</button>
   </div>
 
@@ -485,6 +501,7 @@ function createReceiver(opt) {
   const spec = document.getElementById('spec'), sctx = spec.getContext('2d');
   const dbg = document.getElementById('dbg'), bandsCv = document.getElementById('bands'), bctx = bandsCv.getContext('2d');
   const symsEl = document.getElementById('syms'), dbgTxt = document.getElementById('dbgtxt');
+  const detailEl = document.getElementById('detail'), payTxt = document.getElementById('paytxt');
   const setStatus = t => { statusEl.textContent = t; };
   const params = new URLSearchParams(location.search);
 
@@ -500,7 +517,76 @@ function createReceiver(opt) {
   });
 
   // results for automated tests
-  window.__rx = { messages: [], frames: [], started: false, sampleRate: 0, samples: 0, level: -120, peak: 0 };
+  window.__rx = { messages: [], frames: [], loyalty: [], started: false, sampleRate: 0, samples: 0, level: -120, peak: 0 };
+
+  // ---- loyalty: 8-byte payloads (PROTOCOL.md section 8) are sent to the server for a stamp ----
+  // Same origin as this page.  If the API lives elsewhere, put its origin here and list this page's
+  // origin in the server's CORS_ORIGINS.  (Deliberately not a URL parameter: a crafted link could
+  // otherwise send a customer's fresh code to someone else's server.)
+  const API_BASE = '';
+  const TOKEN_KEY = 'loyalty-token';
+  let memToken = null;
+  const getToken = () => { try { return localStorage.getItem(TOKEN_KEY) || memToken; } catch (e) { return memToken; } };
+  const setToken = t => { memToken = t; try { localStorage.setItem(TOKEN_KEY, t); } catch (e) {} };
+  const toHex = b => Array.from(b, v => v.toString(16).padStart(2, '0')).join('');
+  const faNum = n => Number(n).toLocaleString('fa-IR');
+  const ERR = {
+    invalid: 'این کد معتبر نیست. گوشی رو نزدیک‌تر به دستگاه بگیر و دوباره امتحان کن.',
+    already_used: 'این کد قبلاً استفاده شده. از صندوق‌دار بخواه یک کد جدید پخش کنه.',
+    too_old: 'این کد منقضی شده. از صندوق‌دار بخواه یک کد جدید پخش کنه.',
+    unknown_cafe: 'این دستگاه برای هیچ کافه‌ای ثبت نشده. لطفاً به صندوق‌دار اطلاع بده.',
+    network: 'اتصال به سرور برقرار نشد. اینترنت گوشی رو چک کن و دوباره امتحان کن.',
+    server: 'سرور فعلاً جواب نمی‌ده. چند دقیقه‌ی دیگه دوباره امتحان کن.',
+  };
+  function rateMsg(r) {
+    const m = faNum(Math.max(1, Math.ceil((r.retry_after || 60) / 60)));
+    if (r.reason === 'stamp') return 'مهر این کافه رو به‌تازگی گرفتی. حدود ' + m + ' دقیقه‌ی دیگه می‌تونی مهر بعدی رو بگیری.';
+    if (r.reason === 'new_user') return 'درخواست‌های زیادی از این شبکه اومده. حدود ' + m + ' دقیقه‌ی دیگه دوباره امتحان کن.';
+    return 'تلاش‌های ناموفق زیادی داشتی. حدود ' + m + ' دقیقه‌ی دیگه دوباره امتحان کن.';
+  }
+  function line(text, cls) { const d = document.createElement('div'); if (cls) d.className = cls; d.textContent = text; return d; }
+  // kind: 'ok' (check mark), 'fail' (cross), 'busy' (spinner)
+  function showOverlay(kind, msg, detail) {
+    ok.className = kind === 'ok' ? '' : kind;
+    msgEl.textContent = msg;
+    detailEl.replaceChildren(...detail);
+    void ok.offsetWidth; ok.classList.add('show');
+  }
+  function payloadInfo(e) {
+    return 'loyalty payload ' + e.hex.replace(/(..)(?!$)/g, '$1 ') +
+      '\ncafe ID ' + e.cafe + '   counter (low 16 bits) ' + e.counter16 +
+      '\nserver: ' + (e.result === null ? '…' : e.result + (e.counter != null ? '   counter ' + e.counter : '') +
+                                                (e.stamps != null ? '   stamps ' + e.stamps : '') + (e.reason ? '   (' + e.reason + ')' : ''));
+  }
+
+  async function redeemCode(bytes) {
+    const e = { hex: toHex(bytes), cafe: (bytes[0] << 8) | bytes[1], counter16: (bytes[2] << 8) | bytes[3], result: null };
+    window.__rx.loyalty.push(e);
+    payTxt.textContent = payloadInfo(e);
+    setStatus('در حال ثبت مهر…');
+    showOverlay('busy', 'در حال ثبت مهر…', []);
+    let r;
+    try {
+      const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 12000);
+      const tok = getToken(), headers = { 'content-type': 'application/json' };
+      if (tok) headers.authorization = 'Bearer ' + tok;
+      const res = await fetch(API_BASE + '/api/redeem', { method: 'POST', headers, body: JSON.stringify({ payload: e.hex }), signal: ctl.signal });
+      clearTimeout(timer);
+      try { r = await res.json(); } catch (err) { r = null; }
+      if (!r || !r.result) r = { result: 'server' };     // no API here (e.g. a static host) or a proxy error page
+    } catch (err) { r = { result: 'network' }; }
+    if (r.user_token) setToken(r.user_token);
+    Object.assign(e, { result: r.result, counter: r.counter, stamps: r.stamps, reason: r.reason });
+    payTxt.textContent = payloadInfo(e);
+    if (r.result === 'ok') {
+      showOverlay('ok', r.cafe_name, [line('Code #' + r.counter, 'code'), line('مهرهای شما در این کافه: ' + faNum(r.stamps))]);
+      setStatus('مهر ثبت شد');
+    } else {
+      const m = r.result === 'rate_limited' ? rateMsg(r) : (ERR[r.result] || ERR.invalid);
+      showOverlay('fail', m, r.cafe_name ? [line(r.cafe_name)] : []);
+      setStatus(m);
+    }
+  }
 
   function makeRx() {
     rx = createReceiver({ sampleRate: ctx.sampleRate, fLow, onMessage, onDebug });
@@ -633,18 +719,18 @@ function createReceiver(opt) {
     window.__rx.messages.push({ text, t: meta.t, combined: meta.combined, nfix: meta.nfix });
     if (paused) return;
     paused = true;
-    msgEl.textContent = text;
-    ok.classList.remove('show'); void ok.offsetWidth; ok.classList.add('show');
     if (navigator.vibrate) navigator.vibrate([80, 60, 80]);
-    setStatus('دریافت شد: ' + text);
     logEl.textContent = 'sampleRate: ' + ctx.sampleRate + ' Hz · ' + (meta.nfix ? meta.nfix + ' symbol(s) corrected' : 'no errors') +
       (meta.combined > 1 ? ' · combined ' + meta.combined + ' frames' : '');
+    if (bytes.length === 8) { redeemCode(bytes); return; }
+    showOverlay('ok', text, []);
+    setStatus('دریافت شد: ' + text);
   }
 
   document.addEventListener('visibilitychange', () => { if (!document.hidden && ctx && ctx.state !== 'running') ctx.resume(); });
   btn.addEventListener('click', () => { listening ? (stop(), setStatus('متوقف شد')) : start(); });
   document.getElementById('again').addEventListener('click', () => {
-    ok.classList.remove('show');
+    ok.className = '';
     paused = false;
     if (ctx) makeRx();
     setStatus(listening ? 'در حال گوش دادن…' : 'آماده');

@@ -1,0 +1,21 @@
+{
+  "name": "cafe-loyalty-server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Verifies near-ultrasonic loyalty codes (payload v1) and records stamps",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning src/main.ts",
+    "admin": "node --disable-warning=ExperimentalWarning src/admin.ts",
+    "typecheck": "tsc -p .",
+    "test": "node --disable-warning=ExperimentalWarning --test test/unit.test.ts test/concurrency.test.ts",
+    "test:e2e": "node --disable-warning=ExperimentalWarning --test test/e2e.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "typescript": "5.9"
+  }
+}
